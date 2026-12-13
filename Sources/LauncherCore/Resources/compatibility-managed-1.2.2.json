@@ -1,0 +1,14 @@
+{
+  "id": "dungeons2-managed-1.2.2-r1",
+  "gameId": "dungeons2",
+  "version": "1.2.2.0",
+  "revision": 1,
+  "hashes": {
+    "Dungeons/Binaries/WinGDK/Dungeons-WinGDK-Shipping.exe": "c01ada72acdc8de2694982023b23d7d8ae60191c227858985d6084777bbd853b",
+    "Dungeons/Binaries/WinGDK/XCurl.dll": "ade3c348c55e73c670c188e82d4332347816ec228b220e08213413cf70b6bbb1",
+    "Dungeons/Binaries/WinGDK/XCurl2504.dll": "cd41c0a777861bee4eaf36e6cd8a26ffadaf78a5e4b0f7eb47d34768a3091d80",
+    "Dungeons/Binaries/WinGDK/xgameruntime.dll": "e5f03a978abad9fe416de06f17f3d86693be83abc7842882e1e8b87b6940a7bb",
+    "Dungeons/Binaries/WinGDK/xgameruntime.gdk.dll": "815d0c5b0aa5c84eb6104168da551a4922f49f8dd02dbdf3bbc5119beec11b59",
+    "Dungeons/Binaries/WinGDK/libHttpClient.GDK.dll": "ca94296a372096153806422f5236144c695dfa9cd77607ef1761afc0e5a184b1"
+  }
+}

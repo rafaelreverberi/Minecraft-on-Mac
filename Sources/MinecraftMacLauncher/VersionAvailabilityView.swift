@@ -30,7 +30,7 @@ struct VersionAvailabilityView: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 5) {
                         Label("This version is installed", systemImage: "checkmark.circle.fill").foregroundStyle(LauncherArtwork.accent)
-                        if availability.version != game.baseline {
+                        if !availability.isVerifiedRelease {
                             Label("Not tested · may work", systemImage: "flask").foregroundStyle(.secondary)
                         }
                     }
@@ -57,6 +57,9 @@ struct VersionAvailabilityView: View {
                     }.buttonStyle(.bordered).disabled(model.busy || model.running)
                         .accessibilityIdentifier("versions.downloadUntested")
                 }
+            case .unverifiedRevision:
+                Text("Microsoft lists a different package revision. The verified download above uses the reviewed revision.")
+                    .font(.callout).foregroundStyle(.secondary)
             case .tooOld:
                 Text("This package is older than the latest tested version. Choose the tested download above.")
                     .font(.callout).foregroundStyle(.secondary)
@@ -72,26 +75,26 @@ struct LatestTestedReleaseView: View {
     let game: GameDefinition
     @EnvironmentObject var model: AppModel
     private var installed: Installation? {
-        VersionAvailability.sorted(model.database.installations, game: game).first { $0.version == game.baseline && $0.state == .ready && !$0.usesUntestedVersion }
+        VersionAvailability.sorted(model.database.installations, game: game).first { $0.version == game.baseline && $0.state == .ready && $0.matchesTestedRelease }
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 16) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Latest tested version").font(.headline)
+                    Text("Recommended version").font(.headline)
                     HStack(spacing: 10) {
                         Text(game.baseline).font(.title3.weight(.semibold)).monospacedDigit()
-                        Label(installed == nil ? "Tested" : "Tested · installed", systemImage: "checkmark.seal.fill")
+                        Label(installed == nil ? "Verified" : "Verified · installed", systemImage: "checkmark.seal.fill")
                             .font(.caption).foregroundStyle(LauncherArtwork.accent)
                     }
                 }
                 Spacer(minLength: 0)
                 Button(installed == nil ? "Install \(game.baseline)" : "Reinstall \(game.baseline)") {
-                    Task { await model.installAndPlay(game: game, launch: false, selectForPlay: false) }
+                    Task { await model.installAndPlay(game: game, launch: false, selectForPlay: model.current(for: game) == nil) }
                 }.buttonStyle(.borderedProminent).tint(LauncherArtwork.accent)
                     .disabled(model.busy || model.running).accessibilityIdentifier("versions.downloadTested")
             }
-            Text("Recommended. Installs this exact tested release. Your current Play selection stays unchanged.")
+            Text("Installs the exact verified release. It becomes the Play selection when no version is selected.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }

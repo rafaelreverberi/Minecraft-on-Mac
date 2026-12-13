@@ -125,6 +125,30 @@ impl TokenManager {
             .set(keys::USER_INFO, &serde_json::to_vec(user)?)
     }
 
+    pub fn remove_user_session(&self) -> Result<(), TokenStoreError> {
+        for key in [keys::USER_INFO, keys::USER_TOKENS] {
+            if self.persistent.get(key)?.is_some() {
+                self.persistent.remove(key)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Publish the new identity only after its tokens have been stored.
+    pub fn replace_user_session(
+        &self,
+        user: &User,
+        tokens: HashMap<String, Token>,
+    ) -> Result<(), TokenStoreError> {
+        let user = serde_json::to_vec(user)?;
+        let tokens = serde_json::to_vec(&TokenStore { tokens })?;
+        if self.persistent.get(keys::USER_INFO)?.is_some() {
+            self.persistent.remove(keys::USER_INFO)?;
+        }
+        self.persistent.set(keys::USER_TOKENS, &tokens)?;
+        self.persistent.set(keys::USER_INFO, &user)
+    }
+
     // ---- Ephemeral XSTS-by-relying-party cache --------------------------------
 
     pub fn get_cached_xsts(&self, relying_party: &str) -> Option<XstsResponse> {

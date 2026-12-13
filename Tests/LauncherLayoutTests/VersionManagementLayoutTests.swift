@@ -6,6 +6,38 @@ import LauncherCore
 
 final class VersionManagementLayoutTests: XCTestCase {
     @MainActor
+    func testSharedSignInIsRestoredAndSurvivesFailedUpdateCheck() async throws {
+        let connected = try AccountStatus.decode(Data(#"{"schema":1,"status":"ok","signedIn":true,"entitlement":"unknown"}"#.utf8))
+        let disconnected = try AccountStatus.decode(Data(#"{"schema":1,"status":"ok","signedIn":false,"entitlement":"unknown"}"#.utf8))
+        let available = try AccountStatus.decode(Data(#"{"schema":1,"status":"ok","signedIn":true,"entitlement":"verified","availableVersion":"1.27.0.0"}"#.utf8))
+        let request: AppModel.AccountRequest = { command, game in
+            switch command {
+            case .status, .login: return connected
+            case .logout: return disconnected
+            case .check where game == .bedrock: return available
+            case .check: throw LauncherError("PACKAGE_XBOX_AUTH_FAILED", "Synthetic Xbox authorization failure")
+            case .authorize: return connected
+            }
+        }
+        let model = AppModel(store: nil, diagnostics: nil, requestAccount: request)
+        await model.restoreMicrosoftSession()
+        XCTAssertEqual(model.microsoftSession?.signedIn, true)
+
+        await model.checkUpdates(game: .bedrock)
+        XCTAssertEqual(model.versionAvailability(for: .bedrock).version, "1.27.0.0")
+        await model.checkUpdates(game: .dungeons2)
+        XCTAssertEqual(model.error?.code, "PACKAGE_XBOX_AUTH_FAILED")
+        XCTAssertEqual(model.microsoftSession?.signedIn, true)
+        XCTAssertNil(model.versionAvailability(for: .dungeons2).version)
+        XCTAssertEqual(model.versionAvailability(for: .bedrock).version, "1.27.0.0")
+
+        await model.changeMicrosoftSession(signIn: false)
+        XCTAssertEqual(model.microsoftSession?.signedIn, false)
+        XCTAssertTrue(model.versionChecks.isEmpty)
+        XCTAssertTrue(model.versionCheckedAt.isEmpty)
+    }
+
+    @MainActor
     func testVersionPanelsAndSettingsRenderWithoutLibraryAccess() throws {
         let model = AppModel(store: nil, diagnostics: nil)
         for game in GameDefinition.allCases {
@@ -16,9 +48,9 @@ final class VersionManagementLayoutTests: XCTestCase {
         for (name, game, version) in [("bedrock-installed", GameDefinition.bedrock, GameDefinition.bedrock.baseline),
                                        ("bedrock-newer", .bedrock, "1.27.0.0"),
                                        ("dungeons-installed", .dungeons2, GameDefinition.dungeons2.baseline),
-                                       ("dungeons-newer", .dungeons2, "1.1.3.0")] {
+                                       ("dungeons-newer", .dungeons2, "1.2.3.0")] {
             let data = try JSONSerialization.data(withJSONObject: ["schema": 1, "status": "ok", "signedIn": true, "entitlement": "verified", "availableVersion": version])
-            model.accounts[game] = try AccountStatus.decode(data)
+            model.versionChecks[game] = try AccountStatus.decode(data)
             model.versionCheckedAt[game] = Date(timeIntervalSince1970: 1_792_320_000)
             try render(name, view: VersionsView(game: game, initialTab: .downloads).environmentObject(model), size: NSSize(width: 650, height: 680))
         }
@@ -27,7 +59,7 @@ final class VersionManagementLayoutTests: XCTestCase {
             try render("\(game.rawValue)-advanced-page", view: GameView(game: game, initialSection: .advanced).environmentObject(model), size: NSSize(width: 650, height: 1100), padding: 0)
         }
         try render("game-bedrock", view: GameView(game: .bedrock).environmentObject(model), size: NSSize(width: 650, height: 720))
-        var trial = Installation(version: "1.1.3.0", path: URL(fileURLWithPath: "/fixture/trial"), bottle: "Separate Trial", managed: true, state: .ready)
+        var trial = Installation(version: "1.2.3.0", path: URL(fileURLWithPath: "/fixture/trial"), bottle: "Separate Trial", managed: true, state: .ready)
         trial.experimental = true
         model.database.installations.append(trial)
         model.database.currentByGameId[trial.gameId] = trial.id
@@ -36,10 +68,10 @@ final class VersionManagementLayoutTests: XCTestCase {
         model.database.installations = []
         model.database.currentByGameId = [:]
         let available = try JSONSerialization.data(withJSONObject: ["schema": 1, "status": "ok", "signedIn": true, "entitlement": "verified", "availableVersion": GameDefinition.bedrock.baseline])
-        model.accounts[.bedrock] = try AccountStatus.decode(available)
+        model.versionChecks[.bedrock] = try AccountStatus.decode(available)
         XCTAssertEqual(model.versionAvailability(for: .bedrock).state, .downloadable)
         try render("bedrock-download", view: VersionsView(game: .bedrock, initialTab: .downloads).environmentObject(model), size: NSSize(width: 650, height: 680))
-        model.accounts = [:]
+        model.versionChecks = [:]
         try render("bedrock-unchecked", view: VersionsView(game: .bedrock, initialTab: .downloads).environmentObject(model), size: NSSize(width: 650, height: 680))
         try render("settings", view: SettingsView().environmentObject(model), size: NSSize(width: 650, height: 1100))
         XCTAssertNil(model.store)

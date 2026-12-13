@@ -5,7 +5,10 @@ import LauncherCore
 @main
 struct MinecraftMacLauncherApp: App {
     @StateObject private var model = AppModel()
-    init() { NSApplication.shared.setActivationPolicy(.regular) }
+    init() {
+        NSApplication.shared.setActivationPolicy(.regular)
+        NSApplication.shared.applicationIconImage = LauncherArtwork.image("launcher-mac")
+    }
     var body: some Scene {
         WindowGroup("Minecraft on Mac") { LauncherView().environmentObject(model).frame(minWidth: 900, minHeight: 650).task { await model.load(); NSApplication.shared.activate(ignoringOtherApps: true); if ProcessInfo.processInfo.arguments.contains("--smoke-launch-current") { await model.play() }; if ProcessInfo.processInfo.arguments.contains("--setup") { await model.installAndPlay() }; if ProcessInfo.processInfo.arguments.contains("--setup-bedrock") { await model.installAndPlay(game: .bedrock) }; if ProcessInfo.processInfo.arguments.contains("--repair-current"), let current = model.current { await model.repair(current); if model.error == nil { await model.play() } } } }
         Settings { ScrollView { SettingsView().environmentObject(model).padding(24) }.frame(width: 640, height: 650) }
@@ -76,9 +79,13 @@ struct LauncherView: View {
         }
         .alert("Operation could not finish", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } }), presenting: model.error) { error in
             Button("OK") { model.error = nil }
-            Button("Report on GitHub…") { model.open(ProjectSupport.issueURL(errorCode: error.code)) }
-            Button("Copy Details") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(error.errorDescription ?? "", forType: .string) }
-        } message: { error in Text((error.errorDescription ?? "") + "\n\nIf this keeps happening, please report it on GitHub.") }
+            if error.code == "SIGN_IN_REQUIRED" {
+                Button("Open Settings") { page = .settings; model.error = nil }
+            } else {
+                Button("Report on GitHub…") { model.open(ProjectSupport.issueURL(errorCode: error.code)) }
+                Button("Copy Details") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(error.errorDescription ?? "", forType: .string) }
+            }
+        } message: { error in Text(error.errorDescription ?? "") }
     }
     func row(_ page: Page) -> some View {
         HStack(spacing: 12) {
@@ -105,8 +112,11 @@ struct LauncherDetailViewport<Content: View>: View {
 }
 
 enum LauncherArtwork {
+    static func url(_ name: String, extension ext: String = "png") -> URL? {
+        Bundle.module.url(forResource: name, withExtension: ext, subdirectory: "Resources/Artwork")
+    }
     static func image(_ name: String, extension ext: String = "png") -> NSImage {
-        guard let url = Bundle.module.url(forResource: name, withExtension: ext, subdirectory: "Resources/Artwork"),
+        guard let url = url(name, extension: ext),
               let image = NSImage(contentsOf: url) else { return NSImage(size: NSSize(width: 1, height: 1)) }
         return image
     }
@@ -170,10 +180,10 @@ struct GameView: View {
             HStack {
                 Button("Open Versions & Downloads") { section = .versions }
             }.disabled(model.busy || model.running)
-            AccountView(game: game)
+            LabeledContent("Content license", value: model.versionChecks[game]?.entitlement == "verified" ? "Verified by Microsoft" : "Not checked")
             GameImportOptionsView(game: game)
             if game == .bedrock {
-                Text("Bedrock 1.26.5203.0 · CrossOver 26.3.x · D3DMetal").font(.caption).foregroundStyle(.secondary)
+                Text("Bedrock \(game.baseline) · CrossOver 26.3.x · D3DMetal").font(.caption).foregroundStyle(.secondary)
                 Text("Back up worlds before changing versions. Choosing an older game version does not restore world data.").font(.callout).foregroundStyle(.secondary)
                 BedrockStorageView()
             }
@@ -215,12 +225,16 @@ struct GameView: View {
                         Spacer(minLength: 0)
                         VStack(alignment: .trailing, spacing: 5) {
                             Text(model.current(for: game).map { $0.state != .ready ? "Verification needed" : $0.usesUntestedVersion ? "Not tested · may work" : "Ready to play" } ?? "Choose a version").font(.callout.weight(.medium))
-                            Text(model.accounts[game]?.gamertag ?? "Microsoft account").font(.caption).foregroundStyle(.secondary)
+                            if model.microsoftSession?.signedIn == true {
+                                Text(model.microsoftSession?.gamertag ?? "Microsoft account connected").font(.caption).foregroundStyle(.secondary)
+                            }
                         }
                     } else {
                         VStack(alignment: .leading, spacing: 5) {
                             Text("Install \(game == .bedrock ? "Bedrock Edition" : "Dungeons II")").font(.title3.bold())
-                            Text("Sign in to download your game and set up CrossOver automatically.").font(.callout).foregroundStyle(.secondary)
+                            if model.microsoftSession?.signedIn != true {
+                                Text("Sign in under Settings → Microsoft Account to download your game.").font(.callout).foregroundStyle(.secondary)
+                            }
                         }
                         Spacer(minLength: 0)
                     }
@@ -394,8 +408,8 @@ struct VersionsView: View {
                                 Text(install.version).font(.headline).monospacedDigit()
                                 if install.usesUntestedVersion {
                                     Label("Not tested · may work", systemImage: "flask").font(.caption).foregroundStyle(.secondary)
-                                } else if install.version == game.baseline {
-                                    Text("Latest tested").font(.caption).foregroundStyle(.secondary)
+                                } else if install.matchesTestedRelease && install.state == .ready {
+                                    Label("Verified", systemImage: "checkmark.seal.fill").font(.caption).foregroundStyle(LauncherArtwork.accent)
                                 }
                                 if install.id == model.database.currentByGameId[install.gameId] {
                                     Image(systemName: "checkmark.circle.fill").foregroundStyle(LauncherArtwork.accent).accessibilityLabel("Selected for Play")
@@ -425,6 +439,9 @@ struct VersionsView: View {
                             Text(install.managed ? "Removing this version keeps your saves unless you explicitly choose to delete its environment." : "External installation. Unregistering keeps the original files.")
                             Text(install.path.path).font(.caption.monospaced()).textSelection(.enabled)
                             LabeledContent("Environment", value: install.bottle)
+                            if let revision = install.packageRevision {
+                                LabeledContent("Package revision", value: revision).textSelection(.enabled)
+                            }
                             if model.developerMode { Text(install.compatibilityProfile).font(.caption.monospaced()) }
                         }.font(.caption).foregroundStyle(.secondary).padding(.top, 8)
                     }.font(.caption).foregroundStyle(.secondary)
@@ -474,6 +491,8 @@ struct SettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             Text("Settings").font(.largeTitle.bold())
+            AccountView()
+            DiscordPresenceSettings()
             GroupBox("CrossOver") {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(model.crossOver == nil ? "CrossOver not detected" : "CrossOver detected").font(.headline)
@@ -555,25 +574,28 @@ struct DiagnosticsView: View {
 }
 
 struct AccountView: View {
-    var game: GameDefinition = .dungeons2
     @EnvironmentObject var model: AppModel
     @State private var signOut = false
+    private var signedIn: Bool { model.microsoftSession?.signedIn == true }
     var body: some View {
-        GroupBox("Microsoft package account") {
+        GroupBox("Microsoft Account") {
             VStack(alignment: .leading, spacing: 12) {
-                LabeledContent("Account", value: model.accounts[game]?.gamertag ?? (model.accounts[game]?.signedIn == true ? "Connected" : "Not checked"))
-                LabeledContent("Content license", value: model.accounts[game]?.entitlement == "verified" ? "Verified by Microsoft" : "Not verified")
-                LabeledContent("Available package", value: model.accounts[game]?.availableVersion ?? "Not checked")
+                LabeledContent("Account", value: model.microsoftSession?.gamertag ?? (signedIn ? "Signed in" : model.microsoftSession == nil ? "Unavailable" : "Signed out"))
                 HStack {
-                    Button("Sign In") { Task { await model.accountOperation(.login, game: game) } }
-                    Button("Check Ownership / Updates") { Task { await model.accountOperation(.check, game: game) } }
-                    Button("Sign Out…") { signOut = true }
+                    if signedIn {
+                        Button("Sign Out…") { signOut = true }
+                    } else {
+                        Button("Sign In") { Task { await model.changeMicrosoftSession(signIn: true) } }
+                    }
                 }.disabled(model.busy || model.running)
-                Text("Managed installations use this same Microsoft login through the macOS Keychain bridge. External reference installations retain their existing account.").font(.caption).foregroundStyle(.secondary)
+                if let error = model.microsoftAccountError {
+                    Label(error, systemImage: "exclamationmark.circle").font(.callout).foregroundStyle(.secondary)
+                }
+                Text("Dungeons II and Bedrock use this account for managed installations. Your sign-in is saved in the macOS Keychain.").font(.caption).foregroundStyle(.secondary)
             }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
         }
-        .confirmationDialog("Sign out of the native package account?", isPresented: $signOut, titleVisibility: .visible) {
-            Button("Sign Out", role: .destructive) { Task { await model.accountOperation(.logout, game: game) } }
-        } message: { Text("Removes only this launcher's Microsoft Keychain entries. The working game's current login stays intact. Sign in again to switch the native package account.") }
+        .confirmationDialog("Sign out of the Microsoft account?", isPresented: $signOut, titleVisibility: .visible) {
+            Button("Sign Out", role: .destructive) { Task { await model.changeMicrosoftSession(signIn: false) } }
+        } message: { Text("This removes the launcher's saved sign-in for both games.") }
     }
 }

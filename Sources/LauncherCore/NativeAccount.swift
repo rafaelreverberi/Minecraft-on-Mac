@@ -19,20 +19,22 @@ public struct AccountStatus: Codable, Sendable {
         do { result = try JSONDecoder().decode(Self.self, from: data) } catch {
             throw LauncherError("HELPER_PROTOCOL_FAILED", "Account helper returned an invalid response.")
         }
-        let allowedCodes = ["COMMAND_INVALID", "KEYCHAIN_UNAVAILABLE", "SIGN_OUT_FAILED", "NETWORK_UNAVAILABLE", "MICROSOFT_SERVICE_FAILED", "LOGIN_CANCELLED", "SIGN_IN_REQUIRED", "DEVICE_AUTH_REQUIRED", "STORE_LOOKUP_FAILED", "ENTITLEMENT_NOT_CONFIRMED", "PACKAGE_LOOKUP_FAILED", "PACKAGE_VERSION_INVALID"]
+        let allowedCodes = ["COMMAND_INVALID", "KEYCHAIN_UNAVAILABLE", "SIGN_OUT_FAILED", "NETWORK_UNAVAILABLE", "MICROSOFT_SERVICE_FAILED", "MICROSOFT_SIGN_IN_FAILED", "LOGIN_CANCELLED", "SIGN_IN_REQUIRED", "DEVICE_AUTH_REQUIRED", "STORE_LOOKUP_FAILED", "ENTITLEMENT_NOT_CONFIRMED", "PACKAGE_LOOKUP_FAILED", "PACKAGE_VERSION_INVALID", "PACKAGE_XBOX_AUTH_FAILED", "PACKAGE_METADATA_UNAVAILABLE"]
         guard result.schema == 1, ["ok", "error"].contains(result.status), ["unknown", "verified"].contains(result.entitlement),
               result.availableRevision.map({ UUID(uuidString: $0) != nil }) ?? true,
               result.errorCode.map({ allowedCodes.contains($0) }) ?? true,
               result.gamertag.map({ $0.utf8.count <= 256 && !$0.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) }) ?? true,
               result.availableVersion.map({ (try? PackageVersion($0)) != nil }) ?? true,
-              result.entitlement != "verified" || (result.status == "ok" && result.signedIn && result.availableVersion != nil) else {
+              result.availableVersion == nil || result.entitlement == "verified",
+              result.availableRevision == nil || result.availableVersion != nil,
+              result.entitlement != "verified" || (result.status == "ok" && result.signedIn) else {
             throw LauncherError("HELPER_PROTOCOL_FAILED", "Account helper returned inconsistent data.")
         }
         return result
     }
 }
 public actor NativeAccount {
-    public enum Command: String, Sendable { case status, login, logout, check }
+    public enum Command: String, Sendable { case status, login, logout, check, authorize }
     private var busy = false
     public init() {}
     public nonisolated static func helperURL() throws -> URL {
@@ -60,7 +62,9 @@ public actor NativeAccount {
         let helper = try Self.helperURL()
         let data = try await Task.detached {
             let process = Process(); let pipe = Pipe()
-            process.executableURL = helper; process.arguments = [command.rawValue, game.rawValue]
+            process.executableURL = helper
+            process.arguments = [command.rawValue]
+            if command == .check || command == .authorize { process.arguments?.append(game.rawValue) }
             process.environment = CrossOver.environment().filter { !["WINEDLLOVERRIDES", "WINEDEBUG", "XCURL_COMPAT_IDENTITY"].contains($0.key) }
             process.standardOutput = pipe; process.standardError = FileHandle.nullDevice
             try process.run()
@@ -84,11 +88,28 @@ public actor NativeAccount {
             let message: String
             switch code {
             case "ENTITLEMENT_NOT_CONFIRMED": message = "Microsoft did not confirm a content license for \(game.name). No game data was downloaded."
-            case "SIGN_IN_REQUIRED", "LOGIN_CANCELLED": message = "Microsoft sign-in is required or was cancelled."
+            case "SIGN_IN_REQUIRED": message = "Sign in under Settings → Microsoft Account."
+            case "LOGIN_CANCELLED": message = "Microsoft sign-in was cancelled."
+            case "MICROSOFT_SIGN_IN_FAILED": message = "Microsoft sign-in did not return a usable account session."
+            case "DEVICE_AUTH_REQUIRED": message = "Microsoft device authentication could not be completed."
+            case "STORE_LOOKUP_FAILED": message = "Microsoft Store could not return product information for \(game.name)."
+            case "PACKAGE_LOOKUP_FAILED": message = "Xbox could not return the download information for \(game.name)."
+            case "PACKAGE_XBOX_AUTH_FAILED": message = "Xbox could not authorize the package request for \(game.name)."
+            case "PACKAGE_METADATA_UNAVAILABLE": message = "Xbox returned no usable package information for \(game.name)."
+            case "PACKAGE_VERSION_INVALID": message = "Xbox returned an unrecognized package version for \(game.name)."
             case "KEYCHAIN_UNAVAILABLE": message = "The macOS Keychain is unavailable."
             default: message = "The Microsoft service could not complete this operation."
             }
-            throw LauncherError(code, message, recovery: "Sign in with the account that owns the game and retry. Ownership remains unverified on any failure.")
+            let recovery: String
+            switch code {
+            case "PACKAGE_LOOKUP_FAILED", "PACKAGE_XBOX_AUTH_FAILED", "PACKAGE_METADATA_UNAVAILABLE", "PACKAGE_VERSION_INVALID", "STORE_LOOKUP_FAILED":
+                recovery = status.signedIn ? "Your Microsoft account is still connected. Try the update check again." : "Try again later."
+            case "ENTITLEMENT_NOT_CONFIRMED":
+                recovery = "Check that the account connected in Settings owns the game."
+            default:
+                recovery = ""
+            }
+            throw LauncherError(code, message, recovery: recovery)
         }
         return status
     }

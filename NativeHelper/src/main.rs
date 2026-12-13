@@ -4,7 +4,8 @@ use futures_util::FutureExt;
 use serde::Serialize;
 use std::panic::AssertUnwindSafe;
 use xodus::tokens::TokenManager;
-use xodus::models::secrets::Token;
+use xodus::models::secrets::{LegacyToken, Token, User};
+use xodus::tokens::store::TokenStoreError;
 mod acquire;
 mod signed_package;
 mod bridge;
@@ -29,6 +30,25 @@ struct Reply {
 impl Reply {
     fn signed_out() -> Self { Self { schema:1, status:"ok", signed_in:false, gamertag:None, entitlement:"unknown", available_version:None, available_revision:None, error_code:None } }
     fn failure(code: &'static str) -> Self { let mut r = Self::signed_out(); r.status="error"; r.error_code=Some(code); r }
+    fn signed_in() -> Self {
+        Self { signed_in: true, ..Self::signed_out() }
+    }
+    fn signed_in_failure(code: &'static str) -> Self {
+        Self { signed_in: true, ..Self::failure(code) }
+    }
+}
+
+async fn add_optional_profile(
+    mut reply: Reply,
+    lookup: impl std::future::Future<Output = Result<Option<String>, std::io::Error>>,
+) -> Reply {
+    if let Ok(Ok(Ok(tag))) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        AssertUnwindSafe(lookup).catch_unwind(),
+    ).await {
+        reply.gamertag = tag.filter(|s| s.len() <= 256 && !s.chars().any(char::is_control));
+    }
+    reply
 }
 #[tokio::main]
 async fn main() {
@@ -54,7 +74,11 @@ async fn main() {
                 "PACKAGE_DOWNLOAD_UNAVAILABLE"=>"PACKAGE_DOWNLOAD_UNAVAILABLE",
                 "PACKAGE_AUTHENTICITY_FAILED"=>"PACKAGE_AUTHENTICITY_FAILED",
                 "PACKAGE_FORMAT_UNSUPPORTED"=>"PACKAGE_FORMAT_UNSUPPORTED",
+                "PACKAGE_EXTRACTION_FAILED"=>"PACKAGE_EXTRACTION_FAILED",
                 "TESTED_PACKAGE_UNAVAILABLE"=>"TESTED_PACKAGE_UNAVAILABLE",
+                "PACKAGE_XBOX_AUTH_FAILED"=>"PACKAGE_XBOX_AUTH_FAILED",
+                "PACKAGE_LOOKUP_FAILED"=>"PACKAGE_LOOKUP_FAILED",
+                "PACKAGE_METADATA_UNAVAILABLE"=>"PACKAGE_METADATA_UNAVAILABLE",
                 _=>"INSTALL_FAILED"
             },_=>"INSTALL_FAILED" };
             println!("{}",serde_json::json!({"schema":1,"type":"error","code":code}));std::process::exit(1);
@@ -105,54 +129,95 @@ async fn main() {
 }
 async fn run(command: &str, game_id: &str) -> Reply {
     let game = match game::Game::parse(game_id) { Ok(g)=>g,Err(_)=>return Reply::failure("COMMAND_INVALID") };
-    if !matches!(command, "status" | "login" | "logout" | "check") { return Reply::failure("COMMAND_INVALID"); }
+    if !matches!(command, "status" | "login" | "logout" | "check" | "authorize") { return Reply::failure("COMMAND_INVALID"); }
     if xodus::secrets::init_secrets().is_err() { return Reply::failure("KEYCHAIN_UNAVAILABLE"); }
     let tokens = TokenManager::with_keychain_and_memory();
     if command == "logout" {
-        // Only this helper's private namespace. Never the reference game account.
-        for key in ["dev_license", "device-tokens", "user-tokens", "user-DA"] {
-            if let Ok(entry) = xodus::secrets::get_entry(key) {
-                if entry.get_secret().is_ok() && entry.delete_credential().is_err() { return Reply::failure("SIGN_OUT_FAILED"); }
-            } else { return Reply::failure("SIGN_OUT_FAILED"); }
-        }
-        return Reply::signed_out();
+        return match tokens.remove_user_session() {
+            Ok(()) => Reply::signed_out(),
+            Err(_) => Reply::failure("SIGN_OUT_FAILED"),
+        };
     }
     if command == "status" {
-        let mut r = Reply::signed_out(); r.signed_in = tokens.get_user().is_ok() && tokens.get_user_sts_token().is_ok();
-        return r;
+        return match stored_user_session(&tokens) {
+            Ok(_) => Reply::signed_in(),
+            Err("SIGN_IN_REQUIRED") => Reply::signed_out(),
+            Err(code) => Reply::failure(code),
+        };
     }
     let client = match reqwest::Client::builder().https_only(true).timeout(std::time::Duration::from_secs(60)).user_agent("MinecraftMacLauncher/0.1").build() {
         Ok(c) => c, Err(_) => return Reply::failure("NETWORK_UNAVAILABLE")
     };
+    if command == "login" {
+        xodus::tokens::device::ensure_device_credentials(&client, &tokens).await;
+        let Ok(Token::Legacy(device)) = tokens.get_device_sts_token() else { return Reply::failure("DEVICE_AUTH_REQUIRED"); };
+        if let Err(code) = login::run(&client, &tokens, device.clone()) { return Reply::failure(code); }
+        let (identity, user) = match stored_user_session(&tokens) {
+            Ok(session) => session,
+            Err(code) => return Reply::failure(code),
+        };
+        let profile = async {
+            let xbox = xodus::api::xbox::run(&client, device, user, identity.username, "http://xboxlive.com").await?;
+            Ok(xbox.gamertag().map(str::to_owned))
+        };
+        return add_optional_profile(Reply::signed_in(), profile).await;
+    }
+    if let Err(code) = stored_user_session(&tokens) { return Reply::failure(code); }
     xodus::tokens::device::ensure_device_credentials(&client, &tokens).await;
-    if command == "login" {
-        let _ = login::run(&client, &tokens).await;
-        if tokens.get_user().is_err() || tokens.get_user_sts_token().is_err() { return Reply::failure("LOGIN_CANCELLED"); }
+    if !matches!(tokens.get_device_sts_token(), Ok(Token::Legacy(_))) {
+        return Reply::signed_in_failure("DEVICE_AUTH_REQUIRED");
     }
-    let Ok(Token::Legacy(user)) = tokens.get_user_sts_token() else { return Reply::failure("SIGN_IN_REQUIRED"); };
-    let Ok(Token::Legacy(device)) = tokens.get_device_sts_token() else { return Reply::failure("DEVICE_AUTH_REQUIRED"); };
-    let xbox = xodus::api::xbox::run(&client, device, user, "http://xboxlive.com").await;
-    let gamertag = xbox.gamertag().filter(|s| s.len() <= 256 && !s.chars().any(char::is_control)).map(str::to_string);
-    if command == "login" {
-        return Reply { schema:1, status:"ok", signed_in:true, gamertag, entitlement:"unknown", available_version:None, available_revision:None, error_code:None };
-    }
-    let content_id = match package::get_content_id(&client, game.store_id().to_string(), Some("neutral".into())).await {
-        Ok(id) => id, Err(_) => return Reply::failure("STORE_LOOKUP_FAILED")
+    let content_id = if command == "authorize" {
+        game.content_id().to_owned()
+    } else {
+        match package::get_content_id(&client, game.store_id().to_owned(), Some("neutral".into())).await {
+            Ok(id) => id,
+            Err(_) => return Reply::signed_in_failure("STORE_LOOKUP_FAILED"),
+        }
     };
     // Real content license authorization comes BEFORE package lookup. No game/CDN downloads here.
     if license::get_license(&client, &tokens, content_id.clone(), "neutral".into()).await.is_err() {
-        return Reply { schema:1, status:"error", signed_in:true, gamertag, entitlement:"unknown", available_version:None, available_revision:None, error_code:Some("ENTITLEMENT_NOT_CONFIRMED") };
+        return Reply::signed_in_failure("ENTITLEMENT_NOT_CONFIRMED");
     }
-    let package = match package::get_packages(&client, &tokens, content_id.clone()).await {
-        Ok(p) => p, Err(_) => return Reply::failure("PACKAGE_LOOKUP_FAILED")
+    let verified = Reply { entitlement: "verified", ..Reply::signed_in() };
+    if command == "authorize" { return verified; }
+    let package = match package::get_packages(&client, &tokens, content_id).await {
+        Ok(package) => package,
+        Err(error) => return Reply::signed_in_failure(error.code()),
     };
-    let (version, revision) = match package::normalize_version(&package.version) { Ok(v) => v, Err(_) => return Reply::failure("PACKAGE_VERSION_INVALID") };
-    Reply { schema:1, status:"ok", signed_in:true, gamertag, entitlement:"verified", available_version:Some(version), available_revision:revision, error_code:None }
+    let (version, revision) = match package::normalize_version(&package.version) {
+        Ok(version) => version,
+        Err(_) => return Reply::signed_in_failure("PACKAGE_VERSION_INVALID"),
+    };
+    Reply { available_version: Some(version), available_revision: revision, ..verified }
+}
+
+fn stored_user_session(tokens: &TokenManager) -> Result<(User, LegacyToken), &'static str> {
+    let store_error = |error| match error {
+        TokenStoreError::NotFound => "SIGN_IN_REQUIRED",
+        _ => "KEYCHAIN_UNAVAILABLE",
+    };
+    let identity = tokens.get_user().map_err(store_error)?;
+    let Token::Legacy(token) = tokens.get_user_sts_token().map_err(store_error)? else {
+        return Err("SIGN_IN_REQUIRED");
+    };
+    Ok((identity, token))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn xbox_profile_failure_does_not_fail_microsoft_sign_in() {
+        let reply = add_optional_profile(Reply::signed_in(), async {
+            Err(std::io::Error::other("Xbox profile unavailable"))
+        }).await;
+        assert_eq!(reply.status, "ok");
+        assert!(reply.signed_in);
+        assert!(reply.gamertag.is_none());
+        assert_eq!(reply.entitlement, "unknown");
+        assert!(reply.available_version.is_none());
+    }
     #[test]
     fn failure_is_unknown_not_a_license() {
         let reply = Reply::failure("ENTITLEMENT_NOT_CONFIRMED");

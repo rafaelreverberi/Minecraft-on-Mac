@@ -1,5 +1,5 @@
 {
-  "copyright": "Artwork and official launcher icon: Mojang / Microsoft. Not covered by the launcher GPL license. Unofficial project; no endorsement.",
+  "copyright": "Official game artwork and legacy launcher icon: Mojang / Microsoft. The Minecraft on Mac icon was supplied by the project owner. These images are outside the launcher GPL license.",
   "iconSource": "Official installed Minecraft Launcher, launcher.bundle/Contents/Resources/launcher.icns",
   "assets": [
     {
@@ -13,12 +13,24 @@
       "source": "https://store-images.s-microsoft.com/image/apps.608.13510798885735219.cf55aeca-e690-41e0-a88b-41b0e517a3be.c94e1bfa-1b68-4cf5-9954-f967168480b4?w=1920&format=jpg",
       "product": "Minecraft for Windows",
       "sha256": "6f072b53bfab8e4f0ae23658d3377bf10a232fd2d54c85f23c695fbf622e3089"
+    },
+    {
+      "file": "discord-dungeons.jpg",
+      "source": "https://store-images.s-microsoft.com/image/apps.55764.14305479850136392.1d44bfb9-b43e-4fae-a421-d6f972529d66.0979208f-b84a-4926-8960-0358abea7f3c?w=1024&h=1024&format=jpg",
+      "product": "Minecraft Dungeons II",
+      "sha256": "dba262414002aa30e66d1be6a1283467aefc0812bf73da3eb9b81ef8c8b0fbe8"
+    },
+    {
+      "file": "discord-bedrock.jpg",
+      "source": "https://store-images.s-microsoft.com/image/apps.42664.13510798885735219.3576178f-5830-46af-9837-7194db7781e8.b3e584ef-cdd4-4e1c-ad75-beebd48b7018?w=1024&h=1024&format=jpg",
+      "product": "Minecraft for Windows",
+      "sha256": "13a62296b15f7bc56a2305b5816c65f13f9457b284f2615f2f1cbccee12cde20"
     }
   ],
   "iconEdit": {
     "file": "launcher-mac.png",
-    "method": "Built-in imagegen precise-object-edit",
-    "description": "Official green Creeper launcher icon with blue desktop monitor badge for Minecraft on Mac. Original retained as launcher.png and Launcher.icns.",
-    "prompt": "Preserve official green Creeper icon; add only a small blue rounded-square badge with a white desktop monitor at bottom right; transparent background."
+    "source": "Project owner upload: Voxel-Abenteuer zwischen Overwelt und Dungeon.png",
+    "sha256": "c2ea973abe289f1c838e81acb36fce507ce6da4895e1f4e94145fdef9e93583c",
+    "bundleIcon": "LauncherMac.icns"
   }
 }

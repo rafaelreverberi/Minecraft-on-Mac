@@ -5,6 +5,31 @@ use xodus::models::packagespc::{PackageDetails, PackageResponse};
 use xodus::models::secrets::Token;
 use xodus::tokens::TokenManager;
 
+#[derive(Debug, Clone, Copy)]
+pub enum PackageLookupError {
+    XboxAuthorization,
+    ServiceUnavailable,
+    MissingOrInvalidPackage,
+}
+
+impl std::fmt::Display for PackageLookupError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.code())
+    }
+}
+
+impl std::error::Error for PackageLookupError {}
+
+impl PackageLookupError {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::XboxAuthorization => "PACKAGE_XBOX_AUTH_FAILED",
+            Self::ServiceUnavailable => "PACKAGE_LOOKUP_FAILED",
+            Self::MissingOrInvalidPackage => "PACKAGE_METADATA_UNAVAILABLE",
+        }
+    }
+}
+
 pub async fn get_content_id(
     client: &reqwest::Client,
     product: String,
@@ -18,95 +43,70 @@ pub async fn get_content_id(
     )
     .await?;
 
-    let product_details = displaycatalog.product;
-
-    let mut found_package = None;
-    let mut subprods: Vec<String> = vec![];
-    'o: for availability in &product_details.display_sku_availabilities {
-        for package in &availability.sku.properties.packages {
-            if package
-                .platform_dependencies
-                .iter()
-                .any(|dep| dep.platform_name == "Windows.Desktop")
-            {
-                found_package = Some(package);
-                break 'o;
-            }
-        }
-        for availability in &availability.availabilities {
-            if let Some(licensing_data) = &availability.licensing_data {
-                for satisfies in &licensing_data.satisfying_entitlement_keys {
-                    for entitlement_key in &satisfies.entitlement_keys {
-                        let key: Vec<&str> = entitlement_key.split(":").collect();
-                        if key.len() == 3 && key[0] == "big" {
-                            subprods.push(key[1].to_string());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    subprods.sort();
-    subprods.dedup();
-
-    let Some(package) = found_package else {
-
-        return Err(Box::new(std::io::Error::other(
-            "Windows.Desktop package not found, if you believe this is an error, please report it",
-        )));
-    };
-
-    let Some(content_id) = &package.content_id else {
-
-        return Err(Box::new(std::io::Error::other(
-            "ContentId not found, if you believe this is an error, please report it",
-        )));
-    };
-    Ok(content_id.to_owned())
+    displaycatalog.product.display_sku_availabilities.into_iter()
+        .flat_map(|availability| availability.sku.properties.packages)
+        .filter(|package| package.platform_dependencies.iter()
+            .any(|dependency| dependency.platform_name == "Windows.Desktop"))
+        .filter_map(|package| package.content_id)
+        .find(|id| uuid::Uuid::parse_str(id).is_ok())
+        .ok_or_else(|| std::io::Error::other("Windows Desktop package content ID unavailable").into())
 }
 
 pub async fn get_packages(
     client: &reqwest::Client,
     tokens: &TokenManager,
     content_id: String,
-) -> Result<PackageDetails, Box<dyn std::error::Error>> {
+) -> Result<PackageDetails, PackageLookupError> {
     get_package_version(client,tokens,content_id,None).await
 }
 
 pub async fn get_package_version(
     client: &reqwest::Client, tokens: &TokenManager, content_id: String, version: Option<&str>
-) -> Result<PackageDetails, Box<dyn std::error::Error>> {
-    let dev_token = tokens.get_device_sts_token().unwrap();
-    let Token::Legacy(dev_token) = dev_token else {
-        return Err(Box::new(std::io::Error::other("Invalid STS token")));
+) -> Result<PackageDetails, PackageLookupError> {
+    let Ok(Token::Legacy(device)) = tokens.get_device_sts_token() else {
+        return Err(PackageLookupError::XboxAuthorization);
     };
-    let user_token = tokens.get_user_sts_token().unwrap();
-    let Token::Legacy(legacy) = user_token else {
-        return Err(Box::new(std::io::Error::other("Unsupported user token")));
+    let Ok(Token::Legacy(user)) = tokens.get_user_sts_token() else {
+        return Err(PackageLookupError::XboxAuthorization);
     };
 
-    let xsts_token =
-        xodus::api::xbox::run(client, dev_token, legacy, "http://update.xboxlive.com").await;
+    let authorization = package_authorization(client, tokens, device, user).await
+        .map_err(|_| PackageLookupError::XboxAuthorization)?;
 
-    let endpoint = package_endpoint(&content_id, version)?;
+    let endpoint = package_endpoint(&content_id, version)
+        .map_err(|_| PackageLookupError::MissingOrInvalidPackage)?;
     let response = client
         .get(endpoint)
         .header("x-xbl-contract-version", "3")
-        .header(
-            "Authorization",
-            xodus::api::xbox::get_xsts_auth_header(xsts_token),
-        )
+        .header("Authorization", authorization)
         .send()
-        .await?.error_for_status()?;
+        .await.map_err(|_| PackageLookupError::ServiceUnavailable)?
+        .error_for_status().map_err(|error| match error.status() {
+            Some(reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN) => PackageLookupError::XboxAuthorization,
+            Some(reqwest::StatusCode::NOT_FOUND) => PackageLookupError::MissingOrInvalidPackage,
+            _ => PackageLookupError::ServiceUnavailable,
+        })?;
 
-    let res: PackageResponse = response.json().await?;
+    let res: PackageResponse = response.json().await
+        .map_err(|_| PackageLookupError::MissingOrInvalidPackage)?;
 
-    let PackageResponse::Found(package) = res else {
-        return Err(Box::new(std::io::Error::other(
-            "Package was not found, is it owned by the user?",
-        )));
-    };
-    Ok(package)
+    match res {
+        PackageResponse::Found(package) if package.package_found
+            && uuid::Uuid::parse_str(&package.content_id).ok() == uuid::Uuid::parse_str(&content_id).ok()
+            && !package.package_files.is_empty() => Ok(package),
+        _ => Err(PackageLookupError::MissingOrInvalidPackage),
+    }
+}
+
+async fn package_authorization(
+    client: &reqwest::Client,
+    tokens: &TokenManager,
+    device: xodus::models::secrets::LegacyToken,
+    user: xodus::models::secrets::LegacyToken,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let username = tokens.get_user()?.username;
+    let xbox = xodus::api::xbox::run(client, device, user, username, "http://update.xboxlive.com").await?;
+    Ok(xodus::api::xbox::get_xsts_auth_header(xbox)?)
 }
 
 /// Fixed origin, UUID identity and strictly parsed version; never a caller URL.
@@ -194,9 +194,9 @@ pub async fn audit_bedrock(header_out: Option<&str>) -> Result<(), Box<dyn std::
     let package = get_packages(&client, &tokens, id.clone()).await?;
     let Token::Legacy(device) = tokens.get_device_sts_token()? else { return Err(std::io::Error::other("DEVICE_AUTH_REQUIRED").into()) };
     let Token::Legacy(user) = tokens.get_user_sts_token()? else { return Err(std::io::Error::other("SIGN_IN_REQUIRED").into()) };
-    let xbox = xodus::api::xbox::run(&client, device, user, "http://update.xboxlive.com").await;
+    let authorization = package_authorization(&client, &tokens, device, user).await?;
     let raw: serde_json::Value = client.get(format!("{XBOX_LIVE_PACKAGES_PC}/GetBasePackage/{id}"))
-        .header("x-xbl-contract-version", "3").header("Authorization", xodus::api::xbox::get_xsts_auth_header(xbox))
+        .header("x-xbl-contract-version", "3").header("Authorization", authorization)
         .send().await?.error_for_status()?.json().await?;
     fn shape(value: &serde_json::Value, depth: usize) -> serde_json::Value {
         if depth > 5 {return serde_json::json!("bounded");}
@@ -276,9 +276,10 @@ pub async fn review_download(output:&std::path::Path)->Result<(),Box<dyn std::er
  use super::*;
  #[test] fn tested_download_uses_specific_revision_never_latest() {
   let game=crate::game::Game::Dungeons;
-  let tested=package_endpoint(game.content_id(),Some(game.tested_package_version())).unwrap();
+  let revision=game.tested_package_version(game.baseline()).unwrap();
+  let tested=package_endpoint(game.content_id(),Some(revision)).unwrap();
   assert!(tested.contains("/GetSpecificBasePackage/"));
-  assert!(tested.ends_with(game.tested_package_version()));
+  assert!(tested.ends_with(revision));
   assert!(package_endpoint(game.content_id(),None).unwrap().contains("/GetBasePackage/"));
   assert!(package_endpoint("../account",None).is_err());
   assert!(package_endpoint(game.content_id(),Some("1.1.1.0")).is_err());

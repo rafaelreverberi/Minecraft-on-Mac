@@ -7,7 +7,7 @@ public enum BedrockRuntime {
     public static func profile() throws -> CompatibilityProfile {
         guard let url = Bundle.module.url(forResource: "compatibility-bedrock", withExtension: "json", subdirectory: "Resources") else { throw LauncherError("BEDROCK_RUNTIME_INVALID", "The packaged Bedrock runtime is missing.") }
         let p = try JSONDecoder().decode(CompatibilityProfile.self, from: Data(contentsOf: url))
-        guard p.gameId == "bedrock", p.version == GameDefinition.bedrock.baseline, p.hashes.count == dlls.count - 1 else { throw LauncherError("BEDROCK_RUNTIME_INVALID", "Bedrock profile is invalid.") }
+        guard p.gameId == "bedrock", GameDefinition.bedrock.isTestedVersion(p.version), p.hashes.count == dlls.count - 1 else { throw LauncherError("BEDROCK_RUNTIME_INVALID", "Bedrock profile is invalid.") }
         return p
     }
     private struct Provenance: Decodable { let hashes: [String:String] }
@@ -42,7 +42,7 @@ public enum BedrockRuntime {
         return destination
     }
     public static func validate(_ install: Installation, root: URL, crossOver: CrossOver, runProbes: Bool) throws {
-        try GameDefinition.bedrock.validateInstallVersion(install.version, allowUntested: install.usesUntestedVersion)
+        try GameDefinition.bedrock.validateInstalledVersion(install.version, allowUntested: install.usesUntestedVersion)
         try crossOver.requireBedrockVersion()
         guard install.isOfficialManaged, !install.hashes.isEmpty else { throw LauncherError("BEDROCK_PACKAGE_INVALID", "Bedrock requires an official managed package receipt.") }
         let runtime = try prepare(root: root)

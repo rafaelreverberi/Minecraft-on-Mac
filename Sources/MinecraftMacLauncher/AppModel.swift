@@ -20,15 +20,20 @@ final class AppModel: ObservableObject {
     @Published var developerMode = UserDefaults.standard.bool(forKey: "developerMode") {
         didSet { UserDefaults.standard.set(developerMode, forKey: "developerMode") }
     }
+    @Published var discordEnabled = UserDefaults.standard.bool(forKey: DiscordPresence.enabledKey) {
+        didSet { UserDefaults.standard.set(discordEnabled, forKey: DiscordPresence.enabledKey); updateDiscordPresence() }
+    }
+    private var discordTask: Task<Void, Never>?
+    private var gameLaunchID: UUID?
+    private var gameSession: (game: GameDefinition, started: Date)?
     @Published var selectedBottle = ""
     @Published var selectedGame: GameDefinition = .dungeons2
-    @Published var accounts: [GameDefinition: AccountStatus] = [:]
+    @Published private(set) var microsoftSession: AccountStatus?
+    @Published private(set) var microsoftAccountError: String?
+    @Published var versionChecks: [GameDefinition: AccountStatus] = [:]
     @Published var versionCheckedAt: [GameDefinition: Date] = [:]
-    var account: AccountStatus? {
-        get { accounts[selectedGame] }
-        set { accounts[selectedGame] = newValue }
-    }
-    let nativeAccount = NativeAccount()
+    typealias AccountRequest = (NativeAccount.Command, GameDefinition) async throws -> AccountStatus
+    private let requestAccount: AccountRequest
     let processes = GameProcess()
     var store: LibraryStore?
     var diagnostics: Diagnostics?
@@ -36,11 +41,13 @@ final class AppModel: ObservableObject {
     func current(for game: GameDefinition) -> Installation? { database.current(for: game) }
     var bottles: [String] { crossOver?.bottles() ?? [] }
     /// Supports previews and hosted UI checks without opening the user's library.
-    init(store: LibraryStore?, diagnostics: Diagnostics?) {
+    init(store: LibraryStore?, diagnostics: Diagnostics?, requestAccount: @escaping AccountRequest = NativeAccount().request(_:game:)) {
         self.store = store
         self.diagnostics = diagnostics
+        self.requestAccount = requestAccount
     }
     init() {
+        requestAccount = NativeAccount().request(_:game:)
         do {
             store = try LibraryStore(); diagnostics = Diagnostics(root: LibraryStore.defaultRoot)
         } catch { self.error = error as? LauncherError ?? LauncherError("STARTUP_FAILED", "Launcher storage is unavailable.") }
@@ -48,7 +55,7 @@ final class AppModel: ObservableObject {
     }
     func load() async {
         await refresh()
-        account = try? await nativeAccount.request(.status)
+        await restoreMicrosoftSession()
         guard !database.installations.contains(where: { $0.gameId == "dungeons2" }), let store else { return }
         let legacy = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Games/MinecraftDungeons2-FullyDecrypted")
         if FileManager.default.fileExists(atPath: legacy.appendingPathComponent("MicrosoftGame.config").path), !selectedBottle.isEmpty {
@@ -105,11 +112,7 @@ final class AppModel: ObservableObject {
         error = nil
         await perform {
             if current.isOfficialManaged {
-                let status = try await self.nativeAccount.request(.status, game: game)
-                if !status.signedIn { self.accounts[game] = try await self.nativeAccount.request(.login, game: game) }
-                self.accounts[game] = try await self.nativeAccount.request(.check, game: game)
-            }
-            if current.isOfficialManaged {
+                try await self.authorizeGame(game)
                 let profile = try CompatibilityProfile.forInstallation(current)
                 if profile.hashes.contains(where: { current.hashes[$0.key] != $0.value }) {
                     // A launcher update supplies a new verified runtime; repair only owned files.
@@ -121,7 +124,12 @@ final class AppModel: ObservableObject {
         guard error == nil, database.installations.first(where: { $0.id == current.id })?.state == .ready else { return }
         requestedQuit = nil
         running = true; runningGames.insert(game)
+        let launchID = UUID()
+        gameLaunchID = launchID
         defer {
+            gameLaunchID = nil
+            gameSession = nil
+            updateDiscordPresence()
             running = CrossOver.gameRunning()
             runningGames = GameTermination.runningGames(installations: database.installations, crossOver: crossOver)
         offerTestedUpdate()
@@ -129,11 +137,29 @@ final class AppModel: ObservableObject {
         }
         do {
             try await diagnostics?.record(.launchStarted)
-            let exit = try await processes.launch(current, crossOver: crossOver)
+            let exit = try await processes.launch(current, crossOver: crossOver) { [weak self] in
+                let started = Date()
+                Task { @MainActor [weak self] in
+                    guard let self, self.gameLaunchID == launchID else { return }
+                    self.gameSession = (game, started)
+                    self.updateDiscordPresence()
+                }
+            }
             try await diagnostics?.record(.launchExited, exitCode: exit)
             message = requestedQuit == game ? "Game stopped." : "CrossOver launch process exited with status \(exit)."
             if exit != 0 && requestedQuit != game { error = LauncherError("GAME_EXITED", "The CrossOver launch process exited with status \(exit).", recovery: "Review Diagnostics and check the game in CrossOver.") }
         } catch { self.error = error as? LauncherError ?? LauncherError("LAUNCH_FAILED", "The game could not start.") }
+    }
+
+    private func updateDiscordPresence() {
+        let previous = discordTask
+        previous?.cancel()
+        guard discordEnabled, let gameSession else { return }
+        let presence = DiscordPresence(game: gameSession.game, started: gameSession.started)
+        discordTask = Task.detached(priority: .utility) {
+            await previous?.value
+            await presence.run()
+        }
     }
     func quitGame(_ game: GameDefinition) async {
         guard quittingGame == nil, let crossOver else { return }
@@ -168,18 +194,16 @@ final class AppModel: ObservableObject {
         await perform {
             if self.crossOver == nil { throw LauncherError("CROSSOVER_MISSING", "Install and license CrossOver first. Open Settings for the official download.") }
             self.progress = .init("Checking Microsoft sign-in")
-            self.accounts[game] = try await self.nativeAccount.request(.status, game: game)
-            if self.accounts[game]?.signedIn != true { self.accounts[game] = try await self.nativeAccount.request(.login, game: game) }
             if untestedVersion != nil {
-                self.accounts[game] = try await self.nativeAccount.request(.check, game: game)
-                self.versionCheckedAt[game] = Date()
-                guard self.accounts[game]?.entitlement == "verified" else { throw LauncherError("ENTITLEMENT_NOT_CONFIRMED", "Microsoft did not confirm ownership.") }
+                try await self.fetchAvailableVersion(for: game)
+            } else {
+                try await self.requireMicrosoftSession()
             }
             // The native installer authorizes the exact package before downloading.
             // A tested download must not depend on a successful latest-package lookup.
             let version = untestedVersion ?? game.baseline
             try game.validateInstallVersion(version, allowUntested: untestedVersion != nil)
-            if let untestedVersion, self.accounts[game]?.availableVersion != untestedVersion {
+            if let untestedVersion, self.versionChecks[game]?.availableVersion != untestedVersion {
                 throw LauncherError("PACKAGE_VERSION_CHANGED", "The available version changed. Check for updates again.")
             }
             _ = try await store.install(game: game, version: version, experimental: untestedVersion != nil, selectForPlay: selectForPlay, progress: self.progressHandler())
@@ -190,13 +214,17 @@ final class AppModel: ObservableObject {
     func checkUpdates(game requestedGame: GameDefinition? = nil) async {
         let game = requestedGame ?? selectedGame
         guard !busy, !running else { return }
-        await accountOperation(.check, game: game)
-        guard error == nil, let available = accounts[game]?.availableVersion else { return }
-        message = "Microsoft version information refreshed: \(available)."
+        await perform {
+            self.progress = .init("Checking for game updates")
+            try await self.fetchAvailableVersion(for: game)
+            if let available = self.versionChecks[game]?.availableVersion {
+                self.message = "Microsoft version information refreshed: \(available)."
+            }
+        }
     }
     func versionAvailability(for game: GameDefinition) -> VersionAvailability {
-        VersionAvailability(game: game, availableVersion: accounts[game]?.availableVersion,
-                            revision: accounts[game]?.availableRevision, installations: database.installations,
+        VersionAvailability(game: game, availableVersion: versionChecks[game]?.availableVersion,
+                            revision: versionChecks[game]?.availableRevision, installations: database.installations,
                             selected: current(for: game))
     }
     func clone(_ install: Installation) async {
@@ -216,7 +244,7 @@ final class AppModel: ObservableObject {
         guard let store else { return }
         if install.isOfficialManaged {
             await perform {
-                self.accounts[game] = try await self.nativeAccount.request(.check, game: install.game)
+                try await self.authorizeGame(game)
                 try await store.repairManaged(install.id, progress: self.progressHandler())
                 self.message = "Compatibility repaired and verified. Game data and saved games are preserved."
             }
@@ -234,17 +262,73 @@ final class AppModel: ObservableObject {
         guard let store else { return }
         await perform { try await store.remove(install.id, removeEnvironment: removeEnvironment); try await self.diagnostics?.record(.versionRemoved) }
     }
-    func accountOperation(_ command: NativeAccount.Command, game: GameDefinition? = nil) async {
-        let game = game ?? selectedGame
+    func changeMicrosoftSession(signIn: Bool) async {
         guard !busy, !running else { return }
-        // Clear old ownership evidence immediately, including after a failed new check.
-        accounts[game] = nil; versionCheckedAt[game] = nil; error = nil
         await perform {
-            self.progress = .init(command == .login ? "Waiting for Microsoft sign-in" : "Checking Microsoft account")
-            self.accounts[game] = try await self.nativeAccount.request(command, game: game)
-            if command == .check { self.versionCheckedAt[game] = Date() }
-            if command == .logout { self.accounts.removeAll(); self.versionCheckedAt.removeAll() }
+            self.progress = .init(signIn ? "Waiting for Microsoft sign-in" : "Signing out")
+            self.microsoftAccountError = nil
+            do {
+                self.microsoftSession = try await self.requestAccount(signIn ? .login : .logout, .dungeons2)
+                self.versionChecks.removeAll()
+                self.versionCheckedAt.removeAll()
+            } catch let accountError as LauncherError where accountError.code == "LOGIN_CANCELLED" {
+                return
+            } catch {
+                await self.restoreMicrosoftSession()
+                self.microsoftAccountError = error.localizedDescription
+            }
         }
+    }
+
+    func restoreMicrosoftSession() async {
+        do {
+            _ = try await readMicrosoftSession()
+            microsoftAccountError = nil
+        } catch {
+            microsoftAccountError = error.localizedDescription
+        }
+    }
+
+    private func readMicrosoftSession() async throws -> Bool {
+        let persisted = try await requestAccount(.status, .dungeons2)
+        if persisted.signedIn != microsoftSession?.signedIn || !persisted.signedIn {
+            microsoftSession = persisted
+            if !persisted.signedIn {
+                versionChecks.removeAll()
+                versionCheckedAt.removeAll()
+            }
+        }
+        return persisted.signedIn
+    }
+
+    private func requireMicrosoftSession() async throws {
+        guard try await readMicrosoftSession() else {
+            throw LauncherError("SIGN_IN_REQUIRED", "Sign in under Settings → Microsoft Account.")
+        }
+    }
+
+    private func authorizeGame(_ game: GameDefinition) async throws {
+        try await requireMicrosoftSession()
+        let authorization = try await requestAccount(.authorize, game)
+        guard authorization.entitlement == "verified" else {
+            throw LauncherError("ENTITLEMENT_NOT_CONFIRMED", "Microsoft did not confirm a content license for \(game.name).")
+        }
+    }
+
+    private func clearVersionCheck(for game: GameDefinition) {
+        versionChecks[game] = nil
+        versionCheckedAt[game] = nil
+    }
+
+    private func fetchAvailableVersion(for game: GameDefinition) async throws {
+        clearVersionCheck(for: game)
+        try await requireMicrosoftSession()
+        let result = try await requestAccount(.check, game)
+        guard result.entitlement == "verified", result.availableVersion != nil else {
+            throw LauncherError("PACKAGE_METADATA_UNAVAILABLE", "Xbox returned no usable package information for \(game.name).")
+        }
+        versionChecks[game] = result
+        versionCheckedAt[game] = Date()
     }
     func exportDiagnostics() {
         let panel = NSSavePanel(); panel.nameFieldStringValue = "MinecraftMac-diagnostics.json"

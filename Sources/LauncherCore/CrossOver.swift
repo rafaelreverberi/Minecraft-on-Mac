@@ -72,7 +72,7 @@ public struct CrossOver: Sendable {
 public actor GameProcess {
     private var process: Process?
     public init() {}
-    public func launch(_ install: Installation, crossOver: CrossOver) async throws -> Int32 {
+    public func launch(_ install: Installation, crossOver: CrossOver, onLaunch: @Sendable () -> Void = {}) async throws -> Int32 {
         guard process == nil, !CrossOver.gameRunning() else {
             throw LauncherError("GAME_ALREADY_RUNNING", "A managed game is already running.", recovery: "Quit the game before starting another instance.")
         }
@@ -93,7 +93,13 @@ public actor GameProcess {
         defer { process = nil }
         return try await withCheckedThrowingContinuation { continuation in
             p.terminationHandler = { process in continuation.resume(returning: process.terminationStatus) }
-            do { try p.run() } catch { p.terminationHandler = nil; continuation.resume(throwing: LauncherError("LAUNCH_FAILED", "CrossOver could not start the game.")) }
+            do {
+                try p.run()
+                onLaunch()
+            } catch {
+                p.terminationHandler = nil
+                continuation.resume(throwing: LauncherError("LAUNCH_FAILED", "CrossOver could not start the game."))
+            }
         }
     }
 }

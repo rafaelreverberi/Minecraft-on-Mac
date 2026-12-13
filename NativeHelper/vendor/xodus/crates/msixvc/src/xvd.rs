@@ -735,25 +735,54 @@ impl XvdFile {
                     continue;
                 };
 
-                if only_plain && partition_offset + start >= drive_data_offset + drive_plain_len {
+                let offset = partition_offset.checked_add(start)
+                    .ok_or_else(|| io::Error::other("Invalid NTFS file offset"))?;
+                if only_plain && offset >= drive_data_offset + drive_plain_len {
                     continue;
                 }
-
-                files.insert(
-                    report.path.replace("/", "\\"),
-                    SegmentFile {
-                        offset: partition_offset + start,
-                        length: report.value_length,
-                        data_hashs: vec![],
-                        keep_encrypted: !only_plain
-                            && report.path.to_ascii_lowercase().ends_with(".exe"),
-                    },
-                );
+                let segment = self.ntfs_segment_file(
+                    &report.path,
+                    offset,
+                    report.value_length,
+                    only_plain,
+                )?;
+                files.insert(report.path.replace("/", "\\"), segment);
             }
 
             self.populate_segment_hashes(&mut files)?;
 
             Ok(files)
+        })
+    }
+
+    fn ntfs_segment_file(
+        &self,
+        name: &str,
+        offset: u64,
+        length: u64,
+        only_plain: bool,
+    ) -> io::Result<SegmentFile> {
+        let end = offset.checked_add(length)
+            .ok_or_else(|| io::Error::other("Invalid NTFS file extent"))?;
+        // The XVC region table determines encryption. Some retail packages
+        // store their executable in a plaintext extent.
+        let mut encrypted = false;
+        for section in &self.encrypted_section_infos {
+            let start = section.section_offset;
+            let section_end = start.saturating_add(section.section_length);
+            if length == 0 || section_end <= offset || start >= end {
+                continue;
+            }
+            if encrypted || start > offset || section_end < end {
+                return Err(io::Error::other("NTFS file crosses an encrypted section boundary"));
+            }
+            encrypted = true;
+        }
+        Ok(SegmentFile {
+            offset,
+            length,
+            data_hashs: vec![],
+            keep_encrypted: encrypted && !only_plain && name.to_ascii_lowercase().ends_with(".exe"),
         })
     }
 
@@ -1102,6 +1131,22 @@ mod persistent_tests {
         assert_eq!(std::fs::read(&target).unwrap(),expected);assert_eq!(std::fs::read(&source).unwrap(),encrypted);
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[tokio::test]
+    async fn ntfs_executable_uses_the_region_table_to_determine_encryption() {
+        let (mut xvd, file, _, _) = fixture();
+        let protected = xvd.ntfs_segment_file("Minecraft.Windows.exe", 0, file.length, false).unwrap();
+        assert!(protected.keep_encrypted);
+        assert!(xvd.ntfs_segment_file("Minecraft.Windows.exe", 4095, 2, false).is_err());
+
+        xvd.encrypted_section_infos.clear();
+        let plain = xvd.ntfs_segment_file("Minecraft.Windows.exe", 0, file.length, false).unwrap();
+        assert!(!plain.keep_encrypted);
+        let mut source = std::io::Cursor::new([81; 4096]);
+        let mut output = Vec::new();
+        xvd.extract_file(&mut source, &mut output, &plain, [0; 32], |_, _| {}).await.unwrap();
+        assert_eq!(output, vec![81; file.length as usize]);
+    }
+
     #[tokio::test]
     async fn corrupt_truncated_or_sectionless_protected_files_are_rejected() {
         let (mut xvd,file,mut encrypted,_)=fixture();encrypted[17]^=1;

@@ -11,12 +11,14 @@ pub async fn run(
     client: &reqwest::Client,
     dev_token: LegacyToken,
     legacy: LegacyToken,
+    username: String,
     relying_party: &str,
-) -> XstsResponse {
+) -> Result<XstsResponse, std::io::Error> {
+    let failed = || std::io::Error::other("Xbox authentication failed");
     let user_token = crate::api::live::exchange_user_token(
         client,
         legacy,
-        "USERNAME".to_string(),
+        username,
         dev_token,
         None,
         Some("Silent".to_string()),
@@ -27,33 +29,33 @@ pub async fn run(
         )],
     )
     .await
-    .expect("Failed to get ms user token");
+    .map_err(|_| failed())?;
 
     let user_token: Token = match user_token {
-        ExchangeUserTokenOutcome::Fault(_) => {
-            eprintln!("Failed to get exchange MS token");
-            panic!("TODO");
-        }
+        ExchangeUserTokenOutcome::Fault(_) => return Err(failed()),
         ExchangeUserTokenOutcome::Issued(
-            soap::BodyContent::RequestSecurityTokenResponseCollection(mut collection),
+            soap::BodyContent::RequestSecurityTokenResponseCollection(collection),
         ) => {
-            let token = collection.security_tokens.remove(0);
+            let token = collection
+                .security_tokens
+                .into_iter()
+                .next()
+                .ok_or_else(failed)?;
             token.into()
         }
         ExchangeUserTokenOutcome::Issued(soap::BodyContent::RequestSecurityTokenResponse(
             token,
         )) => (*token).into(),
-        _ => unreachable!("Only responses are handled"),
+        _ => return Err(failed()),
     };
     let Token::Compact(user_token) = user_token else {
-        eprintln!("Unsupported token");
-        panic!("TODO");
+        return Err(failed());
     };
     let resp = authenticate_xbox_user(client, user_token)
         .await
-        .expect("Failed to authenticate Xbox user");
+        .map_err(|_| failed())?;
 
     request_xsts_token(client, resp.token, relying_party)
         .await
-        .expect("Failed to authenticate Xbox user")
+        .map_err(|_| failed())
 }

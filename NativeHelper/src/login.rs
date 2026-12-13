@@ -1,8 +1,6 @@
-use std::process::ExitCode;
-
 use xodus::models::live::{DAProperty, ExchangeUserTokenOutcome};
 use xodus::models::{secrets, soap};
-use xodus::tokens::TokenManager;
+use xodus::tokens::{PASSPORT_STS, TokenManager};
 
 use crate::webview;
 
@@ -10,40 +8,48 @@ const CLIENT_ID: &str = "000000004424da1f";
 const LOGIN_MARKET: &str = "en-US";
 const USER_AUTH_SCOPE: &str = "scope=service::user.auth.xboxlive.com::MBI_SSL&api-version=2.0";
 
-pub async fn run(client: &reqwest::Client, tokens: &TokenManager) -> ExitCode {
-    let token = tokens.get_device_sts_token().unwrap();
-    let secrets::Token::Legacy(token) = token else {
-        eprintln!("Invalid STS token");
-        return ExitCode::FAILURE;
+pub fn run(
+    client: &reqwest::Client,
+    tokens: &TokenManager,
+    device: secrets::LegacyToken,
+) -> Result<(), &'static str> {
+    let handler = LoginHandler::new(client.clone(), device);
+    let Some((user, response)) = webview::run_sessions(handler)
+        .map_err(|_| "MICROSOFT_SIGN_IN_FAILED")?
+        .flatten()
+    else {
+        return Err("LOGIN_CANCELLED");
     };
-    let handler = LoginHandler::new(client.clone(), token, tokens.clone());
-    let output = webview::run_sessions(handler)
-        .expect("failed to login")
-        .flatten();
-    let issued_tokens = match output {
-        Some(soap::BodyContent::RequestSecurityTokenResponseCollection(collection)) => {
+    let issued_tokens = match response {
+        soap::BodyContent::RequestSecurityTokenResponseCollection(collection) => {
             collection.security_tokens
         }
-        Some(soap::BodyContent::RequestSecurityTokenResponse(token)) => vec![*token],
-        None => {
-            eprintln!("Didn't log in");
-            vec![]
-        }
-        _ => unreachable!(),
+        soap::BodyContent::RequestSecurityTokenResponse(token) => vec![*token],
+        _ => return Err("MICROSOFT_SIGN_IN_FAILED"),
     };
 
-    for token in issued_tokens {
-        let address = token.applies_to.endpoint_reference.address.clone();
-        let token = token.into();
-        let address = if let secrets::Token::Legacy(legacy) = &token {
-            legacy.key_name.clone().unwrap_or(address)
-        } else {
-            address
-        };
-        tokens.save_user_token(address, token).unwrap();
+    let issued_tokens: std::collections::HashMap<_, _> = issued_tokens
+        .into_iter()
+        .map(|token| {
+            let address = token.applies_to.endpoint_reference.address.clone();
+            let token = token.into();
+            let address = if let secrets::Token::Legacy(legacy) = &token {
+                legacy.key_name.clone().unwrap_or(address)
+            } else {
+                address
+            };
+            (address, token)
+        })
+        .collect();
+    if !matches!(
+        issued_tokens.get(PASSPORT_STS),
+        Some(secrets::Token::Legacy(_))
+    ) {
+        return Err("MICROSOFT_SIGN_IN_FAILED");
     }
-
-    ExitCode::SUCCESS
+    tokens
+        .replace_user_session(&user, issued_tokens)
+        .map_err(|_| "KEYCHAIN_UNAVAILABLE")
 }
 
 struct LoginHandler {
@@ -51,21 +57,15 @@ struct LoginHandler {
     device: xodus::models::secrets::LegacyToken,
     client_id: String,
     finish: bool,
-    tokens: TokenManager,
 }
 
 impl LoginHandler {
-    fn new(
-        client: reqwest::Client,
-        device: xodus::models::secrets::LegacyToken,
-        tokens: TokenManager,
-    ) -> Self {
+    fn new(client: reqwest::Client, device: xodus::models::secrets::LegacyToken) -> Self {
         Self {
             client,
             device,
             client_id: CLIENT_ID.to_string(),
             finish: false,
-            tokens,
         }
     }
 
@@ -119,7 +119,7 @@ impl LoginHandler {
 }
 
 impl webview::SessionHandler for LoginHandler {
-    type Output = Option<soap::BodyContent>;
+    type Output = Option<(secrets::User, soap::BodyContent)>;
 
     fn bootstrap(
         &mut self,
@@ -153,17 +153,15 @@ impl webview::SessionHandler for LoginHandler {
 
                 // No child stdout outside the structured protocol.
                 runtime.close_session(session_id);
-                Ok(webview::HandlerControl::Complete(None))
+                Err(std::io::Error::other("Microsoft rejected the sign-in exchange").into())
             }
             ExchangeUserTokenOutcome::Issued(da) => {
                 runtime.close_session(session_id);
-                self.tokens
-                    .save_user(&xodus::models::secrets::User {
-                        puid: data.puid,
-                        username: data.username,
-                    })
-                    .unwrap();
-                Ok(webview::HandlerControl::Complete(Some(da)))
+                let user = secrets::User {
+                    puid: data.puid,
+                    username: data.username,
+                };
+                Ok(webview::HandlerControl::Complete(Some((user, da))))
             }
         }
     }

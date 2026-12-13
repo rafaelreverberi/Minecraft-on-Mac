@@ -24,7 +24,7 @@ final class ExperimentalVersionTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: crossOver.bottlesRoot.path))
     }
     func testNewBuildRequiresExplicitOptInAndOldOrMalformedBuildsAreRejected() throws {
-        for (game, version) in [(GameDefinition.dungeons2, "1.1.3.0"), (.bedrock, "1.27.0.0")] {
+        for (game, version) in [(GameDefinition.dungeons2, "1.2.3.0"), (.bedrock, "1.27.0.0")] {
             XCTAssertThrowsError(try game.validateInstallVersion(version, allowUntested: false))
             try game.validateInstallVersion(version, allowUntested: true)
             try game.validateInstallVersion(game.baseline, allowUntested: false)
@@ -35,8 +35,8 @@ final class ExperimentalVersionTests: XCTestCase {
     }
     func testExperimentalProfileDoesNotPinOldGameExecutableOrOriginalGameDLL() throws {
         let tested = try CompatibilityProfile.managed(for: .dungeons2)
-        let experimental = try CompatibilityProfile.forVersion(game: .dungeons2, version: "1.1.3.0", experimental: true)
-        XCTAssertEqual(experimental.version, "1.1.3.0")
+        let experimental = try CompatibilityProfile.forVersion(game: .dungeons2, version: "1.2.3.0", experimental: true)
+        XCTAssertEqual(experimental.version, "1.2.3.0")
         XCTAssertTrue(experimental.id.contains("experimental"))
         XCTAssertNil(experimental.hashes[GameDefinition.dungeons2.executable])
         XCTAssertNil(experimental.hashes["Dungeons/Binaries/WinGDK/libHttpClient.GDK.dll"])

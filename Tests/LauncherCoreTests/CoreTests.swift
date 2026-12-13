@@ -226,7 +226,10 @@ final class CoreTests: XCTestCase {
     func testAccountSchemaRejectsInconsistentEntitlementAndUnknownError() throws {
         let valid = Data(#"{"schema":1,"status":"ok","signedIn":true,"gamertag":"SyntheticTag","entitlement":"verified","availableVersion":"1.1.1.0"}"#.utf8)
         XCTAssertEqual(try AccountStatus.decode(valid).entitlement, "verified")
+        let authorization = Data(#"{"schema":1,"status":"ok","signedIn":true,"entitlement":"verified"}"#.utf8)
+        XCTAssertEqual(try AccountStatus.decode(authorization).entitlement, "verified")
         for bad in [
+            #"{"schema":1,"status":"ok","signedIn":true,"entitlement":"unknown","availableVersion":"1.1.1.0"}"#,
             #"{"schema":1,"status":"ok","signedIn":false,"entitlement":"verified"}"#,
             #"{"schema":1,"status":"error","signedIn":false,"entitlement":"unknown","errorCode":"secret-value"}"#,
             #"{"schema":2,"status":"ok","signedIn":false,"entitlement":"unknown"}"#] {

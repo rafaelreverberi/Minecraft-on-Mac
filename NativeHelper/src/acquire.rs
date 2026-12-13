@@ -161,12 +161,18 @@ pub async fn install(stage:&Path,game_definition:crate::game::Game,experimental:
   crate::package::get_content_id(&client,game_definition.store_id().into(),Some("neutral".into())).await?
  }else{game_definition.content_id().to_owned()};
  crate::license::get_license(&client,&tokens,id.clone(),"neutral".into()).await?;
- let package=crate::package::get_package_version(&client,&tokens,id.clone(),if experimental {None}else{Some(game_definition.tested_package_version())}).await
-    .map_err(|e|if experimental {e}else{std::io::Error::other("TESTED_PACKAGE_UNAVAILABLE").into()})?;
+ let tested_package=if experimental {None}else{Some(game_definition.tested_package_version(requested).ok_or_else(err)?)};
+ let package=crate::package::get_package_version(&client,&tokens,id.clone(),tested_package).await
+    .map_err(|error| if !experimental && matches!(error, crate::package::PackageLookupError::MissingOrInvalidPackage) {
+      std::io::Error::other("TESTED_PACKAGE_UNAVAILABLE")
+    } else { std::io::Error::other(error.code()) })?;
  let (version, revision)=crate::package::normalize_version(&package.version)?;
  game_definition.validate_install(&version,experimental)?;
  if version!=requested {return Err(std::io::Error::other("PACKAGE_VERSION_CHANGED").into())}
- if !experimental && revision.as_deref()!=Some(game_definition.tested_package_version().splitn(5,'.').nth(4).ok_or_else(err)?) {return Err(err())}
+ if let Some(expected)=tested_package {
+  let (_, expected_revision)=crate::package::normalize_version(expected)?;
+  if revision != expected_revision {return Err(std::io::Error::other("PACKAGE_VERSION_CHANGED").into())}
+ }
  if uuid::Uuid::parse_str(&package.content_id)?!=uuid::Uuid::parse_str(&id)? {return Err(err())} // Package identity must match the entitled game.
  let candidates:Vec<_>=package.package_files.iter().filter(|f|f.file_name.to_ascii_lowercase().ends_with(".msixvc")).collect();
  if candidates.len()!=1{return Err(err())}let file=candidates[0];
@@ -179,7 +185,7 @@ pub async fn install(stage:&Path,game_definition:crate::game::Game,experimental:
  }else if game_definition==crate::game::Game::Bedrock {
   let digest=pinned_hash.map(String::as_str).or_else(||(!file.file_hash.is_empty()).then_some(file.file_hash.as_str()));
   if !digest.is_some_and(strong_digest) {return Err(std::io::Error::other("BEDROCK_PACKAGE_INTEGRITY_UNVERIFIED").into())}digest
- }else{if !file.file_hash.is_empty(){Some(file.file_hash.as_str())}else{pinned_hash.map(String::as_str)}};
+ }else{pinned_hash.map(String::as_str).or_else(||(!file.file_hash.is_empty()).then_some(file.file_hash.as_str()))};
  // Developer-only first pin acquisition over authenticated Microsoft HTTPS. Never enabled in distributable builds.
  if expected_hash.is_none() && !experimental && (!cfg!(feature="bootstrap-pins") || game_definition != crate::game::Game::Dungeons) {return Err(err())}
  let file_id=uuid::Uuid::parse_str(&file.content_id)?;
@@ -244,7 +250,8 @@ pub async fn install(stage:&Path,game_definition:crate::game::Game,experimental:
  for (path,file) in paths {
   let target=game.join(path);std::fs::create_dir_all(target.parent().ok_or_else(err)?)?;
   let mut output=tokio::io::BufWriter::with_capacity(2*1024*1024,tokio::fs::File::from_std(create(&target)?));
-  xvd.extract_file(&mut source,&mut output,&file,key,|n,_|{if clock.elapsed().as_millis()>250{progress("decrypting",completed+n,total);clock=std::time::Instant::now();}}).await?;
+  xvd.extract_file(&mut source,&mut output,&file,key,|n,_|{if clock.elapsed().as_millis()>250{progress("decrypting",completed+n,total);clock=std::time::Instant::now();}}).await
+      .map_err(|_| std::io::Error::other("PACKAGE_EXTRACTION_FAILED"))?;
   output.flush().await?;output.get_ref().sync_all().await?;
   if output.get_ref().metadata().await?.len()!=file.length{return Err(err())}completed+=file.length;
  }

@@ -28,10 +28,17 @@ final class VersionAvailabilityTests: XCTestCase {
         XCTAssertNil(result.installedID)
     }
     func testPackageRevisionDifferenceAllowsDownloadAndUnknownRevisionDoesNotClaimUpdate() {
-        for (local, expected) in [("old", VersionAvailability.State.downloadable), ("new", .installed), (nil, .installed)] {
-            let result = VersionAvailability(game: .bedrock, availableVersion: GameDefinition.bedrock.baseline, revision: "new", installations: [installation(revision: local)], selected: nil)
+        let baseline = GameDefinition.bedrock.baseline
+        let currentRevision = "50af56ce-12f6-4fc8-8fd5-730437824145"
+        let differentRevision = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        for (local, expected) in [(differentRevision, VersionAvailability.State.downloadable), (currentRevision, .installed), (nil, .downloadable)] {
+            let result = VersionAvailability(game: .bedrock, availableVersion: baseline,
+                                             revision: currentRevision, installations: [installation(revision: local)], selected: nil)
             XCTAssertEqual(result.state, expected)
         }
+        let unverified = VersionAvailability(game: .bedrock, availableVersion: baseline, revision: differentRevision, installations: [], selected: nil)
+        XCTAssertEqual(unverified.state, .unverifiedRevision)
+        XCTAssertFalse(unverified.isVerifiedRelease)
     }
     func testMissingVersionIsUncheckedAndOrderingIsNumericAndPerGame() {
         XCTAssertEqual(VersionAvailability(game: .bedrock, availableVersion: nil, revision: nil, installations: [], selected: nil).state, .unchecked)

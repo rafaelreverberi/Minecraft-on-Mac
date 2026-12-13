@@ -46,7 +46,12 @@ public struct Installation: Codable, Identifiable, Sendable, Equatable {
     public var packageRevision: String?
     public var origin: String?
     public var experimental: Bool?
-    public var usesUntestedVersion: Bool { experimental == true && !game.isTestedVersion(version) }
+    public var matchesTestedRelease: Bool {
+        guard let expected = game.testedRevision(for: version) else { return false }
+        guard let packageRevision else { return experimental != true }
+        return UUID(uuidString: packageRevision) == expected
+    }
+    public var usesUntestedVersion: Bool { experimental == true && !matchesTestedRelease }
     public var storageBytes: Int64?
     public var displayKind: String { !managed ? "Existing local installation" : (origin == "snapshot" ? "Local snapshot" : (isOfficialManaged ? "Downloaded installation" : "Local snapshot")) }
     public var game: GameDefinition { GameDefinition(rawValue: gameId)! }
@@ -131,20 +136,34 @@ public struct CompatibilityProfile: Codable, Sendable {
     public let revision: Int
     public let hashes: [String: String]
     public static func forInstallation(_ install: Installation) throws -> Self {
-        try forVersion(game: install.game, version: install.version, experimental: install.usesUntestedVersion)
+        try install.game.validateInstalledVersion(install.version, allowUntested: install.usesUntestedVersion)
+        return try profile(for: install.game, version: install.version, experimental: install.usesUntestedVersion)
     }
     public static func forVersion(game: GameDefinition, version: String, experimental: Bool) throws -> Self {
         try game.validateInstallVersion(version, allowUntested: experimental)
+        return try profile(for: game, version: version, experimental: experimental)
+    }
+    private static func profile(for game: GameDefinition, version: String, experimental: Bool) throws -> Self {
         let tested = try managed(for: game, version: game.isTestedVersion(version) ? version : nil)
-        guard experimental && !game.isTestedVersion(version) else { return tested }
+        guard experimental else { return tested }
         // Reuse only supplied compatibility components, never the old game's
         // executable or original libHttpClient hash for a newer game package.
         let hashes = tested.hashes.filter { game == .bedrock || (!$0.key.hasSuffix(".exe") && !$0.key.hasSuffix("libHttpClient.GDK.dll")) }
         return Self(id: tested.id + "-experimental-" + version, gameId: game.rawValue, version: version, revision: tested.revision, hashes: hashes)
     }
     public static func managed(for game: GameDefinition = .dungeons2, version: String? = nil) throws -> Self {
-        if game == .bedrock { return try BedrockRuntime.profile() }
-        let resource = (version ?? game.baseline) == "1.1.2.0" ? "compatibility-managed-1.1.2" : "compatibility-managed"
+        if game == .bedrock {
+            let published = try BedrockRuntime.profile()
+            let target = version ?? game.baseline
+            if target == published.version { return published }
+            return Self(id: "bedrock-managed-\(target)-r1", gameId: game.rawValue, version: target, revision: published.revision, hashes: published.hashes)
+        }
+        let resource: String
+        switch version ?? game.baseline {
+        case "1.1.1.0": resource = "compatibility-managed"
+        case "1.1.2.0": resource = "compatibility-managed-1.1.2"
+        default: resource = "compatibility-managed-1.2.2"
+        }
         guard let url = Bundle.module.url(forResource: resource, withExtension: "json", subdirectory: "Resources") else { throw LauncherError("CATALOG_MISSING", "Managed compatibility profile is missing.") }
         return try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
     }

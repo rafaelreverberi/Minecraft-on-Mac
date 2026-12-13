@@ -86,7 +86,7 @@ public actor LibraryStore {
     public func verify(_ install: Installation, progress: @Sendable (OperationProgress) -> Void = { _ in }) throws -> Installation {
         let profile = install.isOfficialManaged ? try CompatibilityProfile.forInstallation(install) : self.profile
         guard profile.gameId == install.gameId else { throw LauncherError("GAME_IDENTITY_INVALID", "Compatibility profile belongs to another game.") }
-        try install.game.validateInstallVersion(install.version, allowUntested: install.usesUntestedVersion)
+        try install.game.validateInstalledVersion(install.version, allowUntested: install.usesUntestedVersion)
         guard try FileSafety.version(install.path, game: install.game) == profile.version, install.version == profile.version else {
             throw LauncherError("COMPATIBILITY_UNVERIFIED", "This build has no verified compatibility profile.", recovery: "Keep using the current verified build. Do not apply its DLLs to this build.")
         }

@@ -12,7 +12,7 @@ An unofficial native macOS launcher for **Minecraft Dungeons II** and **Minecraf
 > - Provided "as is", without warranty of any kind, under the GPL-3.0 licence in [LICENSE](LICENSE). The authors and distributors are not liable for any damage, data loss, account action or other problem resulting from its use.
 > - Back up your worlds before installing or switching game versions.
 
-**[Download the latest release](../../releases/latest)** · [Quick start](docs/INSTALL.md) · [Changelog](CHANGELOG.md) · [Installation details](docs/MANAGED-INSTALLATION.md) · [Bedrock details](docs/BEDROCK.md) · [Test evidence](docs/ACCEPTANCE.md)
+**[Download the latest preview](../../releases)** · [Quick start](docs/INSTALL.md) · [Changelog](CHANGELOG.md) · [Installation details](docs/MANAGED-INSTALLATION.md) · [Bedrock details](docs/BEDROCK.md) · [Test evidence](docs/ACCEPTANCE.md)
 
 ## Install and play
 
@@ -29,14 +29,14 @@ The app is an **ad-hoc signed, unnotarized preview**. macOS may require explicit
 
 | Game | Latest tested Windows build | CrossOver |
 |---|---|---|
-| Minecraft Dungeons II | 1.1.2.0, pinned package revision | Separately installed and licensed CrossOver; see recorded live acceptance |
-| Minecraft: Bedrock | 1.26.5203.0, reviewed package pin | 26.3.x, D3DMetal |
+| Minecraft Dungeons II | 1.2.2.0, pinned package revision | Separately installed and licensed CrossOver; see recorded live acceptance |
+| Minecraft: Bedrock | 1.26.7003.0, reviewed package pin | 26.3.x, D3DMetal |
 
 Apple silicon, macOS 14+, an entitled Microsoft account, an internet connection and at least 35 GB free during installation are required. Intel and Bedrock Preview/Beta are not supported. Newer game builds can be explicitly installed as untested trials; gameplay compatibility is not guaranteed. Each game has its own selected version, environment and saves.
 
 CrossOver detection currently looks for **CrossOver.app**. A separately named CrossOver Beta.app is not detected, and Bedrock rejects beta-suffixed version strings. General CrossOver Beta support is not claimed.
 
-Dungeons II 1.1.2.0 was fully downloaded and verified, installed through the launcher, and successfully gameplay-tested by the user. Full fresh managed downloads and owned environments were verified on the development Mac for both supported games; Bedrock's menu and actual profile were confirmed by the user after its runtime/package fixes. Independent second-Mac acceptance, Bedrock world save/reopen, controller and multiplayer remain separate unverified boundaries. See [Bedrock acceptance](docs/BEDROCK.md) and the [design/setup review](docs/DESIGN-REVIEW.md).
+The project owner confirmed successful gameplay in Dungeons II 1.2.2.0 and Bedrock 1.26.7003.0. The launcher pins the package revision and SHA-256 for both builds. Full fresh managed downloads and owned environments were verified on the development Mac for both supported games; Bedrock's menu and actual profile were confirmed by the user after its runtime/package fixes. Independent second-Mac acceptance, Bedrock world save/reopen, controller and multiplayer remain separate unverified boundaries. See [Bedrock acceptance](docs/BEDROCK.md) and the [design/setup review](docs/DESIGN-REVIEW.md).
 
 ## A simpler launcher
 
@@ -44,7 +44,7 @@ Dungeons II 1.1.2.0 was fully downloaded and verified, installed through the lau
 - **Play** starts the selected installed copy. **Select version** opens the Versions panel, where you choose which copy to use.
 - **Versions & Downloads** opens its own page for both games. **Installed** lists copies, **Select for Play** chooses one, and the Play button shows exactly which version will start.
 - A new launcher offers the latest tested release when an older version is selected. Choose **Download & Select**, reuse an already installed copy, or **Later**. Downloads select the new copy only after successful verification.
-- **Install a Version** groups the recommended **Latest tested version** download and Microsoft's latest package. Newer releases are marked **Not tested · may work**. Downloads do not start the game or change the current Play selection; after installation the page returns to **Installed**.
+- **Install a Version** groups the recommended **Verified** download and Microsoft's latest package. Newer releases are marked **Not tested · may work**. Downloads return to **Installed**. The verified build becomes the Play selection when no version is already selected.
 - **Advanced** is a separate maintenance page for verification, repair, folders, account checks and import options. Versions and Advanced cannot be open together. Diagnostics are under Settings → Advanced.
 - A small **red X** appears next to Play only for the game identified as running from a registered installation. It force-quits that game's process and its matching CrossOver descendants after rechecking PID, owner, executable and kernel start time. Unsaved progress can be lost. Other games, unrelated processes and the shared Wine server are excluded; this is not a global CrossOver shutdown.
 
@@ -85,7 +85,7 @@ MML_XCURL_INCLUDE=/path/to/official/XCurl/Include python3 scripts/package_app.py
 
 For Swift-only work, `python3 scripts/package_app.py --reuse-compatibility` reuses existing runtime/probe artifacts **only after verifying their recorded digests**. Packaging builds the native helper and Swift executable, restores and checks Bedrock resource bytes, bundles artwork/notices and verifies the ad-hoc signature. Add `--reuse-native-helper /path/to/verified/minecraft-native-helper` to retain the existing signed account helper after checking its recorded digest and signature. It does not install the app or launch a game.
 
-After committing the release source and building the app with its matching version, `python3 scripts/package_release.py 0.4.0` creates the app ZIP, drag-to-Applications DMG, corresponding committed source ZIP and SHA256 manifest. It refuses dirty source trees, version mismatches and overwritten assets.
+After committing the release source and building the app with its matching version, `python3 scripts/package_release.py 0.5.2` creates the app ZIP, drag-to-Applications DMG, corresponding committed source ZIP and SHA256 manifest. It refuses dirty source trees, version mismatches and overwritten assets.
 
 Offline Swift, native-helper/signature and credential-bridge checks run in GitHub CI. Force-quit tests use disposable signed fixture processes and verify that their children exit while an unrelated process survives. Live game/account checks are opt-in and distinct from fixture tests. See [architecture](ARCHITECTURE.md) and [roadmap](docs/ROADMAP.md).
 
